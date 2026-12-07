@@ -3,6 +3,7 @@
 
 #include "stream_post.h"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -16,6 +17,7 @@ httplib::Result post_stream(httplib::Client& client, const std::string& path,
                             const AiConfig& config, const CancellationToken* cancel,
                             StreamAccumulator& acc, StreamOutcome& out) {
     out = StreamOutcome{};
+    const auto sent = std::chrono::steady_clock::now();
 
     httplib::Request req;
     req.method = "POST";
@@ -33,7 +35,9 @@ httplib::Result post_stream(httplib::Client& client, const std::string& path,
 
     auto onEvent = [&](const SseEvent& ev) {
         if (acc.done() || !streamError.empty()) return;
-        ++events;
+        if (++events == 1)
+            out.first_event_seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - sent).count();
         try {
             const StreamDelta delta = acc.add(ev);
             if (show) {

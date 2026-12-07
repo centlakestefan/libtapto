@@ -259,6 +259,7 @@ json OpenAIClient::call_openai(const std::string& user_message, const json& tool
 
     for (;;) {
         tapto::StreamOutcome streamed;
+        const auto attempt = std::chrono::steady_clock::now();
         tapto::OpenAIStreamAccumulator acc;
         auto res = streaming ? tapto::post_stream(*m_api_client, "/v1/chat/completions", headers, body,
                                                   streamConfig(*m_config), cancel, acc, streamed)
@@ -344,7 +345,9 @@ json OpenAIClient::call_openai(const std::string& user_message, const json& tool
                       " completion=" + std::to_string(usage.value("completion_tokens", 0)) +
                       " total=" + std::to_string(usage.value("total_tokens", 0)) + "\n");
             }
-            tapto::report_usage(m_config->usageCallback(), "openai", m_model, resp);
+            tapto::report_usage(m_config->usageCallback(), "openai", m_model, resp,
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - attempt).count(),
+                                streamed.first_event_seconds);
             return resp;
         }
 

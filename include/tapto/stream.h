@@ -137,6 +137,7 @@ private:
     int m_lastToolIndex = -1;
     std::string m_finishReason;
     nlohmann::json m_usage;
+    nlohmann::json m_timings; // llama.cpp's prompt_ms and predicted_ms
     std::string m_id;
     std::string m_model;
 };

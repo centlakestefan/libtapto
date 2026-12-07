@@ -23,6 +23,7 @@ struct StreamOutcome {
     bool handled = false;   // the body was an event stream; `response` is the reply
     bool cancelled = false; // ESC stopped it; `response` is what had arrived
     bool shown = false;     // some of it reached the stream callback
+    double first_event_seconds = 0; // from sending to the first event: the wait for the first token
     nlohmann::json response;
 };
 

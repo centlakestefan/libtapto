@@ -1198,6 +1198,15 @@ void test_usage_from() {
     CHECK_EQ(u.input, std::uint64_t(5));
     CHECK_EQ(u.cache_read, std::uint64_t(25));
     CHECK_EQ(u.output, std::uint64_t(4));
+    CHECK_EQ(u.server_prompt_seconds, 0.0);
+    // llama.cpp's own timings, in milliseconds
+    u = {};
+    CHECK(tapto::usage_from("openai",
+                            json{{"usage", {{"prompt_tokens", 10}, {"completion_tokens", 2}}},
+                                 {"timings", {{"prompt_ms", 1500.0}, {"predicted_ms", 250.0}, {"prompt_n", 10}}}},
+                            u));
+    CHECK_EQ(u.server_prompt_seconds, 1.5);
+    CHECK_EQ(u.server_output_seconds, 0.25);
 
     u = {};
     CHECK(tapto::usage_from("gemini",
@@ -1387,10 +1396,12 @@ void test_openai_stream_accumulator() {
                                                      {"function", {{"name", "read"}, {"arguments", "\"a\"}"}}}}})}}));
         acc.addChunk(chunk(json::object(), "tool_calls"));
         acc.addChunk({{"id", "c1"}, {"choices", json::array()},
-                 {"usage", {{"prompt_tokens", 10}, {"completion_tokens", 5}}}});
+                 {"usage", {{"prompt_tokens", 10}, {"completion_tokens", 5}}},
+                 {"timings", {{"prompt_ms", 40.0}, {"predicted_ms", 9.0}}}});
         CHECK(acc.started());
 
         const json resp = acc.response();
+        CHECK_EQ(resp["timings"].value("prompt_ms", 0.0), 40.0); // llama.cpp's, kept for the usage
         const json& msg = resp["choices"][0]["message"];
         CHECK_EQ(msg["content"].get<std::string>(), std::string("Reading."));
         CHECK_EQ(msg["reasoning_content"].get<std::string>(), std::string("Let me look."));
@@ -1669,17 +1680,20 @@ void test_unknown_tool_hook() {
                                {"tool_calls", json::array({{{"id", "t" + std::to_string(turn)},
                                                             {"type", "function"},
                                                             {"function", {{"name", name}, {"arguments", input.dump()}}}}})}};
-                out = {{"choices", json::array({{{"message", message}, {"finish_reason", "stop"}}})}};
+                out = {{"choices", json::array({{{"message", message}, {"finish_reason", "stop"}}})},
+                       {"usage", {{"prompt_tokens", 9}, {"completion_tokens", 1}}}};
             } else if (dialect == "claude") {
                 json content = turn <= 2 ? json::array({{{"type", "tool_use"}, {"id", "u" + std::to_string(turn)},
                                                          {"name", name}, {"input", input}}})
                                          : json::array({{{"type", "text"}, {"text", "Done."}}});
-                out = {{"content", content}, {"stop_reason", turn <= 2 ? "tool_use" : "end_turn"}};
+                out = {{"content", content}, {"stop_reason", turn <= 2 ? "tool_use" : "end_turn"},
+                       {"usage", {{"input_tokens", 9}, {"output_tokens", 1}}}};
             } else {
                 json parts = turn <= 2 ? json::array({{{"functionCall", {{"name", name}, {"args", input}}}}})
                                        : json::array({{{"text", "Done."}}});
                 out = {{"candidates", json::array({{{"content", {{"role", "model"}, {"parts", parts}}},
-                                                    {"finishReason", "STOP"}}})}};
+                                                    {"finishReason", "STOP"}}})},
+                       {"usageMetadata", {{"promptTokenCount", 9}}}};
             }
             res.set_content(out.dump(), "application/json");
         });
@@ -1690,6 +1704,8 @@ void test_unknown_tool_hook() {
         server.wait_until_ready();
 
         AiConfig cfg;
+        std::vector<tapto::TokenUsage> used;
+        cfg.setUsageCallback([&](const tapto::TokenUsage& u) { used.push_back(u); });
         ToolSpec read;
         read.name = "read_text";
         read.description = "read";
@@ -1716,6 +1732,9 @@ void test_unknown_tool_hook() {
         }
         CHECK_EQ(reply, std::string("Done."));
         CHECK_EQ(asked.size(), std::size_t(2));
+        // every request's time, with its usage
+        CHECK_EQ(used.size(), std::size_t(3));
+        for (const auto& u : used) CHECK(u.seconds > 0 && u.first_token_seconds == 0);
         CHECK_EQ(requests.size(), std::size_t(3));
         if (requests.size() == 3) {
             const std::string second = requests[1].dump(), third = requests[2].dump();

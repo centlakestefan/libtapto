@@ -151,6 +151,7 @@ StreamDelta OpenAIStreamAccumulator::addChunk(const json& chunk) {
     if (chunk.contains("usage") && chunk["usage"].is_object() && !chunk["usage"].empty()) {
         m_usage = chunk["usage"];
     }
+    if (chunk.contains("timings") && chunk["timings"].is_object()) m_timings = chunk["timings"];
 
     auto choices = chunk.find("choices");
     if (choices == chunk.end() || !choices->is_array()) return out;
@@ -261,6 +262,7 @@ json OpenAIStreamAccumulator::response(bool interrupted) const {
     if (!m_id.empty()) resp["id"] = m_id;
     if (!m_model.empty()) resp["model"] = m_model;
     if (!m_usage.is_null()) resp["usage"] = m_usage;
+    if (!m_timings.is_null()) resp["timings"] = m_timings;
     return resp;
 }
 

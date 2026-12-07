@@ -18,12 +18,27 @@ namespace tapto {
 //                cache without charging for it, and report 0)
 //   output       the answer, its reasoning included
 // So input + cache_read + cache_write is the whole prompt.
+//
+// And how long it took, to compare models on more than their speed: the
+// tokens a result needed, priced at one speed for all.
+//   seconds              from sending the request to the whole reply (the
+//                        attempt that succeeded; retries' waits not counted)
+//   first_token_seconds  streamed: from sending to the first event, mostly
+//                        the prompt being read; 0 when not streamed
+//   server_prompt_seconds, server_output_seconds
+//                        the server's own time reading the prompt and
+//                        writing the reply, where it reports them (llama.cpp's
+//                        timings.prompt_ms and predicted_ms); 0 otherwise
 struct TokenUsage {
     std::string model;
     std::uint64_t input = 0;
     std::uint64_t output = 0;
     std::uint64_t cache_read = 0;
     std::uint64_t cache_write = 0;
+    double seconds = 0;
+    double first_token_seconds = 0;
+    double server_prompt_seconds = 0;
+    double server_output_seconds = 0;
 };
 
 // Called once for each request that succeeded and reported its usage, on the
@@ -57,6 +72,13 @@ inline std::uint64_t num(const nlohmann::json& o, const char* key) {
     return v > 0 ? static_cast<std::uint64_t>(v) : 0;
 }
 inline std::uint64_t less(std::uint64_t a, std::uint64_t b) { return a > b ? a - b : 0; }
+inline double seconds_of_ms(const nlohmann::json& o, const char* key) {
+    if (!o.is_object()) return 0;
+    auto it = o.find(key);
+    if (it == o.end() || !it->is_number()) return 0;
+    const double v = it->get<double>();
+    return v > 0 ? v / 1000.0 : 0;
+}
 } // namespace usage_detail
 
 // The usage in a response of the dialect ("claude", "openai", "gemini"):
@@ -89,6 +111,11 @@ inline bool usage_from(const std::string& dialect, const nlohmann::json& resp, T
         out.cache_read = cached;
         out.cache_write = 0;
         out.output = num(u, responses ? "output_tokens" : "completion_tokens");
+        // llama.cpp's server says how long it spent on each
+        if (auto t = resp.find("timings"); t != resp.end()) {
+            out.server_prompt_seconds = seconds_of_ms(*t, "prompt_ms");
+            out.server_output_seconds = seconds_of_ms(*t, "predicted_ms");
+        }
         return true;
     }
     if (dialect == "gemini") {
@@ -107,13 +134,16 @@ inline bool usage_from(const std::string& dialect, const nlohmann::json& resp, T
 }
 
 // For the clients: hands the response's usage to the callback, if there is
-// one. A callback that throws does not fail the request.
+// one, with how long the request took (TokenUsage). A callback that throws
+// does not fail the request.
 inline void report_usage(const UsageCallback& cb, const std::string& dialect, const std::string& model,
-                         const nlohmann::json& resp) {
+                         const nlohmann::json& resp, double seconds = 0, double first_token_seconds = 0) {
     if (!cb) return;
     TokenUsage u;
     if (!usage_from(dialect, resp, u)) return;
     u.model = model;
+    u.seconds = seconds;
+    u.first_token_seconds = first_token_seconds;
     try {
         cb(u);
     } catch (...) {

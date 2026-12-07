@@ -183,6 +183,7 @@ json ClaudeClient::call_claude(const std::string& user_message, const json& tool
 
     for (;;) {
         tapto::StreamOutcome streamed;
+        const auto attempt = std::chrono::steady_clock::now();
         tapto::ClaudeStreamAccumulator acc;
         auto res = streaming ? tapto::post_stream(*m_api_client, "/v1/messages", headers, body,
                                                   streamConfig(*m_config), cancel, acc, streamed)
@@ -263,7 +264,9 @@ json ClaudeClient::call_claude(const std::string& user_message, const json& tool
             } else {
                 m_lastInputTokens = 0;
             }
-            tapto::report_usage(m_config->usageCallback(), "claude", m_model, resp);
+            tapto::report_usage(m_config->usageCallback(), "claude", m_model, resp,
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - attempt).count(),
+                                streamed.first_event_seconds);
             return resp;
         }
 

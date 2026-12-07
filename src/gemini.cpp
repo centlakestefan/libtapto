@@ -169,6 +169,7 @@ nlohmann::json GeminiClient::call_gemini(
     for (;;) {
         // Use persistent SSL client for connection reuse
         tapto::StreamOutcome streamed;
+        const auto attempt = std::chrono::steady_clock::now();
         tapto::GeminiStreamAccumulator acc;
         auto res = streaming ? tapto::post_stream(*m_api_client, stream_path, headers, body_str,
                                                   streamConfig(*m_config), cancel, acc, streamed)
@@ -224,7 +225,9 @@ nlohmann::json GeminiClient::call_gemini(
                 }
             }
             m_lastInputTokens = resp.value("usageMetadata", json::object()).value("promptTokenCount", 0);
-            tapto::report_usage(m_config->usageCallback(), "gemini", m_model, resp);
+            tapto::report_usage(m_config->usageCallback(), "gemini", m_model, resp,
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - attempt).count(),
+                                streamed.first_event_seconds);
             return resp;
         }
 
