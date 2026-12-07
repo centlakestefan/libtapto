@@ -4,7 +4,9 @@
 #pragma once
 
 #include <any>
+#include <functional>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,6 +25,16 @@ public:
     // Optional cancellation token: when the user presses ESC the watcher thread
     // sets this flag, and the model's tool loop checks it to stop early.
     const CancellationToken* cancel = nullptr;
+
+    // Optional answer to a call of a tool that is not in `tools`. A model
+    // trained in other harnesses calls their tools' names -- OpenHands'
+    // editor commands view, create and str_replace as tools of their own,
+    // Qwen Code's read_file, pi's read -- and the program knows its own tools
+    // well enough to run such a call as one of them. Returns the tool result,
+    // or nullopt for the usual "Unknown tool" error listing the tools. An
+    // exception is answered as a failing tool's would be.
+    std::function<std::optional<std::string>(Context&, const std::string& name, const nlohmann::json& input)>
+        unknown_tool;
 
     bool has(const std::string& key) const { return m_store.count(key) > 0; }
     void remove(const std::string& key) { m_store.erase(key); }
@@ -44,3 +56,28 @@ public:
 private:
     std::map<std::string, std::any> m_store;
 };
+
+namespace tapto {
+
+// What a provider's loop answers a call of a tool not in its registry: the
+// context's unknown_tool if it takes the call, else formatUnknownToolError.
+template <class Registry>
+std::string answerUnknownTool(Context& context, const std::string& tool_name, const nlohmann::json& input,
+                              const Registry& registry) {
+    if (context.unknown_tool) {
+        std::optional<std::string> answer;
+        try {
+            answer = context.unknown_tool(context, tool_name, input);
+        }
+        catch (const ConnectionLost&) {
+            throw;
+        }
+        catch (const std::exception& e) {
+            return "ERROR: Tool execution failed: " + std::string(e.what());
+        }
+        if (answer) return *answer;
+    }
+    return formatUnknownToolError(tool_name, registry);
+}
+
+} // namespace tapto

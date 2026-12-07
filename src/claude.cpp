@@ -533,7 +533,7 @@ std::string ClaudeClient::chat(Context& context, const std::string& user_message
                     }
                 }
                 else {
-                    result = formatUnknownToolError(tool_name, m_tool_registry);
+                    result = tapto::answerUnknownTool(context, tool_name, tool_input, m_tool_registry);
                     mclog("Unknown tool requested: " + tool_name + "\n");
                 }
 

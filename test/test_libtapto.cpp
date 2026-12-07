@@ -1649,6 +1649,84 @@ void test_compact_in_turn() {
     }
 }
 
+// A call of a tool not in the registry goes to the context's unknown_tool,
+// which may answer it; a nullopt or no hook gives the usual error.
+void test_unknown_tool_hook() {
+    for (const std::string dialect : {"openai", "claude", "gemini"}) {
+        httplib::Server server;
+        std::vector<json> requests;
+        server.Post(R"(.*)", [&](const httplib::Request& req, httplib::Response& res) {
+            requests.push_back(json::parse(req.body));
+            const std::size_t turn = requests.size();
+            const std::string name = turn == 1 ? "view" : "bogus";
+            const json input = {{"path", "a.txt"}};
+            json out;
+            if (dialect == "openai") {
+                json message = {{"role", "assistant"}, {"content", "Done."}};
+                if (turn <= 2)
+                    message = {{"role", "assistant"},
+                               {"content", nullptr},
+                               {"tool_calls", json::array({{{"id", "t" + std::to_string(turn)},
+                                                            {"type", "function"},
+                                                            {"function", {{"name", name}, {"arguments", input.dump()}}}}})}};
+                out = {{"choices", json::array({{{"message", message}, {"finish_reason", "stop"}}})}};
+            } else if (dialect == "claude") {
+                json content = turn <= 2 ? json::array({{{"type", "tool_use"}, {"id", "u" + std::to_string(turn)},
+                                                         {"name", name}, {"input", input}}})
+                                         : json::array({{{"type", "text"}, {"text", "Done."}}});
+                out = {{"content", content}, {"stop_reason", turn <= 2 ? "tool_use" : "end_turn"}};
+            } else {
+                json parts = turn <= 2 ? json::array({{{"functionCall", {{"name", name}, {"args", input}}}}})
+                                       : json::array({{{"text", "Done."}}});
+                out = {{"candidates", json::array({{{"content", {{"role", "model"}, {"parts", parts}}},
+                                                    {"finishReason", "STOP"}}})}};
+            }
+            res.set_content(out.dump(), "application/json");
+        });
+        const int port = server.bind_to_any_port("127.0.0.1");
+        CHECK(port > 0);
+        if (port <= 0) return;
+        std::thread listener([&] { server.listen_after_bind(); });
+        server.wait_until_ready();
+
+        AiConfig cfg;
+        ToolSpec read;
+        read.name = "read_text";
+        read.description = "read";
+        read.executor = [](Context&, const json&) { return std::string("text"); };
+        const std::string url = "http://127.0.0.1:" + std::to_string(port);
+        std::unique_ptr<AiBackend> client;
+        if (dialect == "openai") client = std::make_unique<OpenAIClient>(&cfg, url, "m", "k");
+        else if (dialect == "claude") client = std::make_unique<ClaudeClient>(&cfg, url, "m", "k");
+        else client = std::make_unique<GeminiClient>(&cfg, url, "m", "k");
+        client->start();
+        Context ctx;
+        ctx.tools.push_back(read);
+        std::vector<std::string> asked;
+        ctx.unknown_tool = [&](Context&, const std::string& name, const json& input) -> std::optional<std::string> {
+            asked.push_back(name);
+            if (name == "view") return "viewed " + input.value("path", std::string());
+            return std::nullopt;
+        };
+        std::string reply;
+        try {
+            reply = client->chat(ctx, "Do the task.");
+        } catch (const std::exception& e) {
+            std::cerr << "unknown tool (" << dialect << "): " << e.what() << "\n";
+        }
+        CHECK_EQ(reply, std::string("Done."));
+        CHECK_EQ(asked.size(), std::size_t(2));
+        CHECK_EQ(requests.size(), std::size_t(3));
+        if (requests.size() == 3) {
+            const std::string second = requests[1].dump(), third = requests[2].dump();
+            CHECK(second.find("viewed a.txt") != std::string::npos);
+            CHECK(third.find("Unknown tool 'bogus'. Available tools: read_text") != std::string::npos);
+        }
+        server.stop();
+        listener.join();
+    }
+}
+
 // Claude and Gemini refusing a request as too long: compacted the same way,
 // the new conversation in their own shape.
 void test_compact_claude_gemini() {
@@ -3261,6 +3339,7 @@ int main() {
     test_compact_helpers();
     test_compact_in_turn();
     test_compact_claude_gemini();
+    test_unknown_tool_hook();
     test_compact_guard_and_stop();
     test_stop_after_tool_answered_once();
     test_compact_reply_cut();

@@ -479,7 +479,7 @@ std::string GeminiClient::chat(Context& context, const std::string& user_message
                 }
             }
             else {
-                result = formatUnknownToolError(tool_name, m_tool_registry);
+                result = tapto::sanitizeToolResult(tapto::answerUnknownTool(context, tool_name, args, m_tool_registry), tool_name);
                 mclog("Unknown tool requested: " + tool_name + "\n");
             }
 
