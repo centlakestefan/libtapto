@@ -1474,18 +1474,61 @@ void test_misnamed_arguments() {
 
 // Compaction inside a turn: the pieces (compact.h).
 void test_compact_helpers() {
-    const std::string seed = tapto::compact_seed("Do the task.", "", "Read a.go; b.go remains.", "M a.go");
-    CHECK(seed.rfind("Do the task.\n\n---\n(This conversation outgrew", 0) == 0);
+    using Prompts = std::vector<std::string>;
+    const std::string seed = tapto::compact_seed({"Do the task."}, "Read a.go; b.go remains.", "M a.go");
+    CHECK(seed.rfind("Do the task.\n\n---\n(This conversation was compacted when it outgrew", 0) == 0);
     CHECK(seed.find("## Summary of the work so far\n\nRead a.go; b.go remains.") != std::string::npos);
     CHECK(seed.find("## The state of the work now\n\nM a.go") != std::string::npos);
-    CHECK(seed.find("request being worked on") == std::string::npos);
-    CHECK_EQ(tapto::task_of_seed(seed), std::string("Do the task."));
-    CHECK_EQ(tapto::task_of_seed("Do the task."), std::string("Do the task."));
-    CHECK(tapto::compact_seed("T", "T", "S", "").find("state of the work") == std::string::npos);
-    CHECK(tapto::compact_seed("T", "T", "S", "").find("request being worked on") == std::string::npos);
-    // a later turn's own request beside the first one
-    CHECK(tapto::compact_seed("T", "Now fix the tests.", "S", "")
-              .find("## The request being worked on now\n\nNow fix the tests.") != std::string::npos);
+    CHECK(tapto::prompts_of_seed(seed) == std::optional<Prompts>(Prompts{"Do the task."}));
+    CHECK(!tapto::prompts_of_seed("Do the task."));
+    CHECK(tapto::compact_seed({"T"}, "S", "").find("state of the work") == std::string::npos);
+    CHECK(tapto::compact_seed({"T"}, "S", "", true).find("outgrew") == std::string::npos);
+
+    // every request, word for word and in order: the instruction between the
+    // first and the last is not left to the summary
+    const Prompts three = {"Read this code.", "Do this change.", "You have been given all the access you need."};
+    const std::string s3 = tapto::compact_seed(three, "S", "");
+    CHECK(s3.find("Read this code.") < s3.find("Do this change.") &&
+          s3.find("Do this change.") < s3.find("all the access") && s3.find("all the access") < s3.find("compacted"));
+    CHECK(s3.find("the last is the most recent") != std::string::npos);
+    CHECK(tapto::prompts_of_seed(s3) == std::optional<Prompts>(three));
+
+    // the history's requests: tool results are none, a seed gives its own, an
+    // older /compact's summary none
+    json h = json::array();
+    h.push_back({{"role", "user"}, {"content", s3}});
+    h.push_back({{"role", "assistant"}, {"content", "ok"}});
+    h.push_back({{"role", "user"}, {"content", json::array({{{"type", "tool_result"}, {"content", "x"}},
+                                                            {{"type", "text"}, {"text", "riding along"}}})}});
+    h.push_back({{"role", "tool"}, {"content", "y"}});
+    h.push_back({{"role", "user"}, {"parts", json::array({{{"functionResponse", {{"name", "r"}}}}})}});
+    h.push_back({{"role", "user"}, {"content", json::array({{{"type", "text"}, {"text", "And the tests."}}})}});
+    CHECK(tapto::user_prompts(h) == Prompts({three[0], three[1], three[2], "And the tests."}));
+    CHECK(tapto::user_prompts(json::array(
+              {{{"role", "user"}, {"content", "(The conversation prior to this point has been summarized for "
+                                              "context):\nold"}},
+               {{"role", "user"}, {"parts", json::array({{{"text", "go"}}})}}})) == Prompts({"go"}));
+
+    // the shape before: the task, and the turn's request in its section
+    const std::string old = "T\n\n---\n(This conversation outgrew the model's context window and was compacted. "
+                            "...)\n\n## The request being worked on now\n\nNow fix the tests.\n\n## Summary of the "
+                            "work so far\n\nS";
+    CHECK(tapto::prompts_of_seed(old) == std::optional<Prompts>(Prompts{"T", "Now fix the tests."}));
+    CHECK(tapto::prompts_of_seed("T\n\n---\n(This conversation outgrew the model's context window and was "
+                                 "compacted.)\n\n## Summary of the work so far\n\nS") ==
+          std::optional<Prompts>(Prompts{"T"}));
+
+    // a pasted log cut; too many together: the first and the latest kept,
+    // and cut once, not again on the next compaction
+    const std::string log(20000, 'L');
+    const std::string cut = tapto::compact_seed({log}, "S", "");
+    CHECK(cut.size() < 8000 && cut.find("(20000 characters in all)") != std::string::npos);
+    CHECK(tapto::compact_seed(*tapto::prompts_of_seed(cut), "S", "") == cut);
+    Prompts many;
+    for (int i = 0; i < 12; ++i) many.push_back("request " + std::to_string(i) + " " + std::string(3000, 'r'));
+    const auto kept = tapto::prompts_of_seed(tapto::compact_seed(many, "S", ""));
+    CHECK(kept && kept->size() < many.size() && kept->front() == many.front() && kept->back() == many.back());
+    CHECK(tapto::compact_seed(many, "S", "").find("left out for room") != std::string::npos);
 
     CHECK(tapto::is_context_overflow("Bad Request (400): ... Requested token count exceeds the model's maximum "
                                      "context length of 262144 tokens."));
@@ -1904,6 +1947,87 @@ void test_compact_guard_and_stop() {
         server.stop();
         listener.join();
     }
+}
+
+// /compact compacts as a turn does: the user's requests word for word (the
+// instruction between the first and the last too), the summary asked for
+// with the focus, the program's state; on no summary, nothing changed.
+void test_compact_command() {
+    httplib::Server server;
+    std::vector<json> requests;
+    std::string summary = "SUMMARY: the change is half done.";
+    server.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+        requests.push_back(json::parse(req.body));
+        json message = {{"role", "assistant"}, {"content", summary}};
+        res.set_content(json{{"choices", json::array({{{"message", message}, {"finish_reason", "stop"}}})}}.dump(),
+                        "application/json");
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    CHECK(port > 0);
+    if (port <= 0) return;
+    std::thread listener([&] { server.listen_after_bind(); });
+    server.wait_until_ready();
+
+    AiConfig cfg;
+    std::vector<tapto::CompactInfo> told;
+    cfg.setCompactCallback([&](const tapto::CompactInfo& i) {
+        told.push_back(i);
+        return std::string("M a.go");
+    });
+    OpenAIClient client(&cfg, "http://127.0.0.1:" + std::to_string(port), "m", "k");
+    client.start();
+    json h = json::array();
+    h.push_back({{"role", "user"}, {"content", "Read this code."}});
+    h.push_back({{"role", "assistant"}, {"content", "Read it."}});
+    h.push_back({{"role", "user"}, {"content", "Do this change."}});
+    h.push_back({{"role", "assistant"},
+                 {"content", nullptr},
+                 {"tool_calls", json::array({{{"id", "t0"},
+                                              {"type", "function"},
+                                              {"function", {{"name", "edit"}, {"arguments", "{}"}}}}})}});
+    h.push_back({{"role", "tool"}, {"tool_call_id", "t0"}, {"content", "access denied"}});
+    h.push_back({{"role", "assistant"}, {"content", "I need write access."}});
+    h.push_back({{"role", "user"}, {"content", "You have been given all the access you need."}});
+    client.loadHistory(h);
+
+    tapto::ChatCommands c;
+    c.ai = &cfg;
+    c.client = &client;
+    int changed = 0;
+    c.history_changed = [&] { ++changed; };
+    auto run = [&](const std::string& line) {
+        const auto r = tapto::run_chat_command(line, c);
+        return r ? (r->error ? "ERR " : "") + r->text : std::string("(not a command)");
+    };
+
+    // no summary: the conversation as it was
+    summary = "";
+    CHECK(starts_with(run("/compact"), "ERR compaction failed: no summary came back"));
+    CHECK(client.getHistory() == h);
+    CHECK_EQ(changed, 0);
+    CHECK(told.empty());
+
+    summary = "SUMMARY: the change is half done.";
+    CHECK_EQ(run("/compact the edit"), std::string("(conversation compacted)"));
+    CHECK_EQ(changed, 1);
+    CHECK_EQ(told.size(), std::size_t(1));
+    if (!told.empty()) CHECK(told[0].command);
+    const json& asked = requests.back();
+    CHECK(!asked.contains("tools"));
+    const std::string ask = asked["messages"][0].value("content", "");
+    CHECK(ask.find("### user\nDo this change.") != std::string::npos);
+    CHECK(ask.find("keep in mind: the edit") != std::string::npos);
+    const json after = client.getHistory();
+    CHECK_EQ(after.size(), std::size_t(1));
+    const std::string seed = tapto::first_user_text(after);
+    CHECK(seed.find("outgrew") == std::string::npos);
+    CHECK(seed.find("SUMMARY: the change is half done.") != std::string::npos);
+    CHECK(seed.find("## The state of the work now\n\nM a.go") != std::string::npos);
+    CHECK(tapto::prompts_of_seed(seed) ==
+          std::optional<std::vector<std::string>>(std::vector<std::string>{
+              "Read this code.", "Do this change.", "You have been given all the access you need."}));
+    server.stop();
+    listener.join();
 }
 
 // ESC while a tool runs: the tool finishes, its result goes in, and the turn
@@ -3360,6 +3484,7 @@ int main() {
     test_compact_claude_gemini();
     test_unknown_tool_hook();
     test_compact_guard_and_stop();
+    test_compact_command();
     test_stop_after_tool_answered_once();
     test_compact_reply_cut();
     test_retry_budget();

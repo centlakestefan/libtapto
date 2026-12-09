@@ -22,16 +22,32 @@ namespace tapto {
 constexpr int kMinReplyTokens = 1024;
 
 const char* const kCompactPrompt =
-    "The conversation above has grown too long for the model's context window and is being compacted. "
-    "Summarize it as a compact, structured note for carrying on with the task: the task's goal, the "
-    "decisions made and why, the files read or changed and what changed in them, what is done, what "
-    "remains and what to do next, and what was learned that the rest of the work needs (commands, errors "
-    "and how they were solved, findings). Tool outputs shown as omitted were long; say what they were "
-    "for. Reply with the summary only.";
+    "The conversation above is being compacted: it will go on from the user's requests, kept word for "
+    "word, and a summary of the rest. Summarize it as a compact, structured note for carrying on with the "
+    "work: what the user asked for and how later requests changed, narrowed or unblocked earlier ones (say "
+    "which request the work is on now and what it asks for), the decisions made and why, the files read or "
+    "changed and what changed in them, what is done, what remains and what to do next, and what was learned "
+    "that the rest of the work needs (commands, errors and how they were solved, findings). Tool outputs "
+    "shown as omitted were long; say what they were for. Reply with the summary only.";
 
 namespace {
 
-const char* const kSeedMark = "\n\n---\n(This conversation outgrew the model's context window";
+// A compaction's message: the requests, kNextMark between two, then kSeedMark
+// and the rest. kOldSeedMark: the shape before, the task before it and the
+// turn's request in a section after it.
+const char* const kSeedMark = "\n\n---\n(This conversation was compacted";
+const char* const kOldSeedMark = "\n\n---\n(This conversation outgrew the model's context window";
+const char* const kNextMark = "\n\n---\n(The user's next request:)\n\n";
+const char* const kOldTurnHead = "\n\n## The request being worked on now\n\n";
+const char* const kSummaryHead = "\n\n## Summary of the work so far\n\n";
+// what the clients' beginWithSummary (the /compact before) seeded with
+const char* const kOldSummaryPrefix = "(The conversation prior to this point has been summarized for context):";
+
+// One request in a compaction's message at most this long, and all of them
+// together at most this: a pasted log is cut, and the oldest after the first
+// left out. A cut one may run past the limit by its note and is not cut again.
+constexpr std::size_t kSeedPromptChars = 6000;
+constexpr std::size_t kSeedPromptsChars = 24000;
 
 // An image counts as this many characters (about 1600 tokens), not its
 // base64 payload's hundreds of kilobytes.
@@ -87,6 +103,39 @@ std::string text_of(const json& content) {
 
 std::string args_text(const json& a) {
     return clip(a.is_string() ? a.get<std::string>() : a.dump(), kTranscriptArgs);
+}
+
+// A user message's text, or nullopt when it is not a request: not a user's,
+// or tool results (with whatever text rides along), or no text at all.
+std::optional<std::string> prompt_text(const json& m) {
+    if (!m.is_object() || m.value("role", std::string()) != "user") return std::nullopt;
+    if (m.contains("content") && m["content"].is_string()) return m["content"].get<std::string>();
+    const json* blocks = m.contains("content") && m["content"].is_array() ? &m["content"]
+                         : m.contains("parts") && m["parts"].is_array()   ? &m["parts"]
+                                                                          : nullptr;
+    if (!blocks) return std::nullopt;
+    std::string text;
+    for (const json& b : *blocks) {
+        if (!b.is_object()) continue;
+        if (b.value("type", std::string()) == "tool_result" || b.contains("functionResponse")) return std::nullopt;
+        if (b.contains("text") && b["text"].is_string() && b.value("type", std::string("text")) == "text" &&
+            !b.value("thought", false))
+            text += (text.empty() ? "" : "\n") + b["text"].get<std::string>();
+    }
+    if (text.empty()) return std::nullopt;
+    return text;
+}
+
+void split_into(const std::string& s, std::vector<std::string>& out) {
+    const std::string next = kNextMark;
+    std::size_t from = 0;
+    for (;;) {
+        const std::size_t at = s.find(next, from);
+        std::string one = s.substr(from, at == std::string::npos ? std::string::npos : at - from);
+        if (one.find_first_not_of(" \t\r\n") != std::string::npos) out.push_back(std::move(one));
+        if (at == std::string::npos) return;
+        from = at + next.size();
+    }
 }
 
 } // namespace
@@ -186,19 +235,74 @@ std::string compact_transcript(const json& history) {
     return out;
 }
 
-std::string task_of_seed(const std::string& first_message) {
-    const auto at = first_message.find(kSeedMark);
-    return at == std::string::npos ? first_message : first_message.substr(0, at);
+std::optional<std::vector<std::string>> prompts_of_seed(const std::string& message) {
+    std::size_t at = message.find(kSeedMark);
+    const bool old = at == std::string::npos;
+    if (old) at = message.find(kOldSeedMark);
+    if (at == std::string::npos) return std::nullopt;
+    std::vector<std::string> out;
+    split_into(message.substr(0, at), out);
+    if (old) {
+        // the turn's request, when it was another than the task
+        const std::size_t turn = message.find(kOldTurnHead, at);
+        if (turn != std::string::npos) {
+            const std::size_t from = turn + std::string(kOldTurnHead).size();
+            const std::size_t end = message.find(kSummaryHead, from);
+            if (end != std::string::npos) out.push_back(message.substr(from, end - from));
+        }
+    }
+    return out;
 }
 
-std::string compact_seed(const std::string& task, const std::string& turn, const std::string& summary,
-                         const std::string& state) {
-    std::string s = task + kSeedMark +
-                    " and was compacted. What was done so far is summarized below: carry on with the task from "
-                    "where it stands. What tools showed before is not in this conversation any more; read again "
-                    "what you need.)\n\n";
-    if (!turn.empty() && turn != task) s += "## The request being worked on now\n\n" + turn + "\n\n";
-    s += "## Summary of the work so far\n\n" + summary;
+std::vector<std::string> user_prompts(const json& history) {
+    std::vector<std::string> out;
+    if (!history.is_array()) return out;
+    for (const json& m : history) {
+        std::optional<std::string> text = prompt_text(m);
+        if (!text) continue;
+        if (auto seeded = prompts_of_seed(*text)) {
+            for (auto& p : *seeded) out.push_back(std::move(p));
+            continue;
+        }
+        if (text->rfind(kOldSummaryPrefix, 0) == 0) continue;
+        if (text->find_first_not_of(" \t\r\n") != std::string::npos) out.push_back(std::move(*text));
+    }
+    return out;
+}
+
+std::string compact_seed(const std::vector<std::string>& prompts, const std::string& summary,
+                         const std::string& state, bool command) {
+    // each cut to its limit, then the first and as many of the latest as fit
+    std::vector<std::string> cut;
+    for (const std::string& p : prompts)
+        cut.push_back(p.size() <= kSeedPromptChars + 64 ? p : clip(p, kSeedPromptChars));
+    std::size_t keep_from = cut.size(); // the latest kept from here on
+    std::size_t total = cut.empty() ? 0 : cut.front().size();
+    while (keep_from > 1 && total + cut[keep_from - 1].size() <= kSeedPromptsChars) {
+        --keep_from;
+        total += cut[keep_from].size();
+    }
+    if (keep_from == cut.size() && cut.size() > 1) keep_from = cut.size() - 1; // the latest, whatever its size
+    std::string s;
+    for (std::size_t i = 0; i < cut.size(); ++i) {
+        if (i != 0 && i < keep_from) continue;
+        if (!s.empty()) s += kNextMark;
+        s += cut[i];
+    }
+    const std::size_t left_out = cut.size() > 1 ? keep_from - 1 : 0;
+    s += kSeedMark;
+    s += command ? "." : " when it outgrew the model's context window.";
+    if (cut.size() > 1)
+        s += " Above are the user's requests, word for word and in the order given: the last is the most "
+             "recent, and the earlier ones say what it refers to.";
+    else if (cut.size() == 1)
+        s += " Above is the user's request, word for word.";
+    if (left_out)
+        s += " " + std::to_string(left_out) + (left_out == 1 ? " request" : " requests") +
+             " between the first and the ones after it were left out for room; the summary covers them.";
+    s += " What was done so far is summarized below: go on from where the work stands. What tools showed "
+         "before is not in this conversation any more; read again what you need.)";
+    s += kSummaryHead + summary;
     if (!state.empty()) s += "\n\n## The state of the work now\n\n" + state;
     return s;
 }
@@ -264,9 +368,26 @@ bool AiBackend::compactTurn(const AiConfig& cfg, const std::string& why, const C
     if (m_compactedThis || m_compactedPrev)
         throw std::runtime_error("The conversation outgrew the model's context window again right after it was "
                                  "compacted (" + why + "); the turn stops here instead of compacting it again.");
+    std::string error;
+    if (!summarizeAndBegin(cfg, why, std::string(), false, cancel, error)) return false;
+    m_compactedThis = true;
+    return true;
+}
+
+std::string AiBackend::compactNow(const AiConfig& cfg, const std::string& focus, const CancellationToken* cancel) {
+    if (m_compacting) return "a compaction is already under way";
+    std::string error;
+    summarizeAndBegin(cfg, "/compact", focus, true, cancel, error);
+    return error;
+}
+
+bool AiBackend::summarizeAndBegin(const AiConfig& cfg, const std::string& why, const std::string& focus,
+                                  bool command, const CancellationToken* cancel, std::string& error) {
     const json before = getHistory();
-    if (!before.is_array() || before.empty()) return false;
-    const std::string task = tapto::task_of_seed(tapto::first_user_text(before));
+    if (!before.is_array() || before.empty()) {
+        error = "the conversation is empty";
+        return false;
+    }
     const std::size_t tokens_before = m_lastInputTokens;
     const std::size_t sent_before = m_sentChars;
 
@@ -278,9 +399,11 @@ bool AiBackend::compactTurn(const AiConfig& cfg, const std::string& why, const C
     m_compacting = true;
     std::string summary;
     try {
-        const std::string prompt = "The conversation so far:\n\n" +
-                                   tapto::compact_transcript(buildTrimmedHistoryForSummary()) + "\n---\n\n" +
-                                   tapto::kCompactPrompt;
+        std::string prompt = "The conversation so far:\n\n" +
+                             tapto::compact_transcript(buildTrimmedHistoryForSummary()) + "\n---\n\n" +
+                             tapto::kCompactPrompt;
+        if (focus.find_first_not_of(" \t\r\n") != std::string::npos)
+            prompt += " The user asked for this compaction and wants the summary to keep in mind: " + focus;
         // its reply within what the window leaves, when it is known
         int reply = tapto::kCompactReplyTokens;
         if (cfg.contextWindow() > 0) {
@@ -291,6 +414,7 @@ bool AiBackend::compactTurn(const AiConfig& cfg, const std::string& why, const C
         summary = requestOnce(prompt, reply, cancel);
     } catch (const std::exception& e) {
         mclog(std::string("[compact] the summary failed: ") + e.what() + "\n");
+        error = e.what();
         summary.clear();
     }
     m_compacting = false;
@@ -302,14 +426,18 @@ bool AiBackend::compactTurn(const AiConfig& cfg, const std::string& why, const C
         // request had its own)
         m_lastInputTokens = tokens_before;
         m_sentChars = sent_before;
-        mclog(std::string("[compact] ") + (stopped ? "stopped" : "no summary") +
-              "; the conversation is kept as it was (" + why + ")\n");
+        if (stopped) error = "stopped";
+        else if (error.empty()) error = "no summary came back";
+        mclog(std::string("[compact] ") + error + "; the conversation is kept as it was (" + why + ")\n");
         return false;
     }
+    mclog("[compact] summary (" + std::to_string(summary.size()) + " characters):\n" + summary +
+          "\n[compact] --- end of summary ---\n");
     tapto::CompactInfo info;
     info.why = why;
     info.tokens_before = tokens_before ? tokens_before : tapto::history_chars(before) / 4;
     info.summary_chars = summary.size();
+    info.command = command;
     std::string state;
     if (cfg.compactCallback()) {
         try {
@@ -318,8 +446,7 @@ bool AiBackend::compactTurn(const AiConfig& cfg, const std::string& why, const C
             mclog(std::string("[compact] the program's state of the work failed: ") + e.what() + "\n");
         }
     }
-    beginWith(tapto::compact_seed(task, tapto::task_of_seed(m_turnPrompt), summary, state));
-    m_compactedThis = true;
+    beginWith(tapto::compact_seed(tapto::user_prompts(before), summary, state, command));
     mclog("[compact] " + why + ": the conversation (about " + std::to_string(info.tokens_before) +
           " tokens) starts again from a " + std::to_string(summary.size()) + "-character summary\n");
     return true;

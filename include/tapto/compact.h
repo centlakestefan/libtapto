@@ -9,18 +9,23 @@
 // compacts the conversation itself, as /compact does, when the next request
 // would not fit the model's context window (AiConfig::contextWindow), or when
 // the provider refused one as too long. The conversation then starts again
-// from the task as it was first given (and the turn's own request, when that
-// is another), a summary of the work so far and the state of the work now
-// (the program's, from AiConfig::compactCallback: a working tree's changed
-// files and diff), and the turn goes on.
+// from the user's requests, every one word for word and in the order given
+// (a later one often only makes sense beside an earlier one: "do this
+// change", then "you have the access you need"), a summary of the work so far
+// and the state of the work now (the program's, from AiConfig::compactCallback:
+// a working tree's changed files and diff), and the turn goes on.
 //
 // At most once for a request, and not for two requests in a row: a
 // conversation that outgrows the window again straight after a compaction
 // would only compact again and again, so the turn fails instead.
+//
+// /compact (AiBackend::compactNow) compacts the same way, between turns.
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -30,6 +35,7 @@ struct CompactInfo {
     std::string why;               // what made it compact
     std::size_t tokens_before = 0; // the conversation's estimated size then
     std::size_t summary_chars = 0;
+    bool command = false;          // /compact, between turns: no turn goes on
 };
 
 // Told after a turn's conversation was summarized, before it starts again.
@@ -60,12 +66,23 @@ std::string first_user_text(const nlohmann::json& history);
 // tool blocks without tools, no two user turns in a row.
 std::string compact_transcript(const nlohmann::json& history);
 
-// The conversation a compaction starts again from. `task` is the first user
-// message (when that is itself an earlier compaction's, its task part);
-// `turn`, the request of the turn being compacted, when that is another.
-std::string compact_seed(const std::string& task, const std::string& turn, const std::string& summary,
-                         const std::string& state);
-std::string task_of_seed(const std::string& first_message);
+// The user's requests in a history of any dialect, in order: each user
+// message's text. A turn of tool results is not one; a compaction's message
+// gives the requests it was started from (prompts_of_seed); an older
+// /compact's summary gives none.
+std::vector<std::string> user_prompts(const nlohmann::json& history);
+
+// The conversation a compaction starts again from, as one user message:
+// `prompts` word for word (one too long cut, and the ones after the first
+// left out from the oldest when they are too many together), then `summary`
+// and `state`. `command`: /compact's, not a window's.
+std::string compact_seed(const std::vector<std::string>& prompts, const std::string& summary,
+                         const std::string& state, bool command = false);
+
+// The requests a compaction's message was started from, in order (also one
+// in the shape before them: the task, then the turn's request); nullopt for
+// a message that is not one.
+std::optional<std::vector<std::string>> prompts_of_seed(const std::string& message);
 
 // A history's size in characters as a model would read it: its text, with
 // each image (a base64 payload) counted as a fixed size, not its bytes.

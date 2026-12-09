@@ -6,9 +6,7 @@
 #include "tapto/aibackend.h"
 #include "tapto/aiconfig.h"
 #include "tapto/config.h"
-#include "tapto/context.h"
 #include "tapto/fstools.h"
-#include "tapto/log.h"
 #include "tapto/paths.h"
 #include "tapto/policy.h"
 #include "tapto/program.h"
@@ -191,60 +189,19 @@ ChatCommandResult clear(ChatCommands& c) {
     return ok("(conversation cleared" + note + ")");
 }
 
-// Ask the model to summarize the discussion so far, then restart from that
-// summary; `focus` is what to keep in mind ("/compact the CMake changes").
+// The conversation compacted now the way a turn compacts it when it outgrows
+// the context window (tapto/compact.h): the user's requests word for word, a
+// summary of the rest and the program's state of the work. `focus` is what
+// the summary should keep in mind ("/compact the CMake changes").
 ChatCommandResult compact(const std::string& focus, ChatCommands& c) {
-    if (!c.client) return fail("/compact is not available here.");
+    if (!c.client || !c.ai) return fail("/compact is not available here.");
     if (!c.client->hasHistory()) return ok("(nothing to compact: the conversation is empty)");
-
-    // Tool-free context so the model summarizes instead of editing files.
-    Context summarize_ctx;
-    const std::string prompt =
-        "Summarize the entire conversation so far as a compact, structured note: "
-        "the user's goals, decisions made, files read or modified, and the current "
-        "state of any in-progress task. Reply with the summary only. " +
-        (focus.empty() ? std::string() : "Emphasize: " + focus);
-    // Snapshot the conversation so a failed or empty summarization can be
-    // rolled back instead of throwing the session away: compaction must never
-    // leave you with nothing.
-    const auto before = c.client->getHistory();
-    // Feed the summarizer a trimmed view of the conversation -- large tool
-    // results and file payloads swapped for short placeholders -- so this
-    // (the biggest request of the session) stays small and keeps output-token
-    // headroom on providers that share one window for input and output (vLLM,
-    // Ollama, LM Studio, ...). The live history is untouched: a success
-    // replaces it with the summary (beginWithSummary) and a failure restores
-    // `before`, so the trimmed copy is never kept either way.
-    const auto trimmed = c.client->buildTrimmedHistoryForSummary();
-    c.client->loadHistory(trimmed);
-    mclog("[/compact] summarization input: " + std::to_string(before.dump().size()) +
-          " serialized bytes -> " + std::to_string(trimmed.dump().size()) + " after trimming\n");
-    std::string summary;
-    try {
-        if (c.progress) c.progress("(summarizing the conversation...)");
-        summary = c.client->chat(summarize_ctx, prompt);
-    } catch (const std::exception& e) {
-        // The summarize request was made in-turn, so a failure may have
-        // appended stray messages: the untouched conversation comes back.
-        c.client->loadHistory(before);
-        mclog(std::string("[/compact] FAILED: ") + e.what() + "\n");
-        return fail(std::string("compaction failed: ") + e.what());
-    }
-    mclog("[/compact] raw summary (" + std::to_string(summary.size()) + " bytes):\n" + summary +
-          "\n[/compact] --- end of raw summary ---\n");
-    // Thinking models (Claude, Gemini) may return the summary inside their
-    // reasoning blocks, which the text-only reply drops: that would reseed the
-    // conversation with an empty note. Never discard a real session for an
-    // empty summary.
-    if (summary.find_first_not_of(" \t\r\n") == std::string::npos) {
-        c.client->loadHistory(before);
-        mclog("[/compact] empty summary; original conversation kept\n");
-        return fail("compaction produced no summary; the conversation is kept as it was.");
-    }
-    c.client->beginWithSummary(summary);
+    if (c.progress) c.progress("(summarizing the conversation...)");
+    // Never discards the conversation: on a failure or an empty summary it is
+    // kept as it was.
+    const std::string error = c.client->compactNow(*c.ai, focus);
+    if (!error.empty()) return fail("compaction failed: " + error + "; the conversation is kept as it was.");
     if (c.history_changed) c.history_changed();
-    mclog("[/compact] reseeded the conversation with a " + std::to_string(summary.size()) +
-          "-byte summary\n");
     return ok("(conversation compacted)");
 }
 

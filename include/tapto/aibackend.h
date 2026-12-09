@@ -137,12 +137,18 @@ public:
     // streamConfig(): the config whose stream callback a request tells (none
     // for the summary's).
     void beginTurn(const std::string& user_message) {
-        m_turnPrompt = user_message;
+        (void)user_message; // in the history already: the compaction's seed takes it from there
         m_compactedThis = m_compactedPrev = false;
     }
     void fitWindow(const AiConfig& cfg, std::size_t tools_chars, const CancellationToken* cancel,
                    bool again = false);
     bool compactTurn(const AiConfig& cfg, const std::string& why, const CancellationToken* cancel);
+    // /compact: the conversation compacted now, between turns, the way a turn
+    // compacts it, with `focus` for the summary to keep in mind; told to
+    // cfg's compactCallback with CompactInfo::command. "" when it was; else
+    // why not, the conversation kept as it was.
+    std::string compactNow(const AiConfig& cfg, const std::string& focus = std::string(),
+                           const CancellationToken* cancel = nullptr);
     int outputLimit(const AiConfig& cfg) const;
     const AiConfig& streamConfig(const AiConfig& cfg) const;
 
@@ -171,10 +177,15 @@ protected:
     bool m_compactedThis = false;
     bool m_compactedPrev = false;
     bool m_compactStopped = false; // the last compaction was stopped (cancel)
-    std::string m_turnPrompt;      // the turn's user message, for a compaction's seed
     const AiConfig* m_quiet = nullptr; // the summary's config while it is asked for
 
 private:
+    // compactTurn's and compactNow's: the summary asked for, and the
+    // conversation begun again from the user's requests, it and the state
+    // (compact_seed); false and `error` when it was not, nothing changed.
+    bool summarizeAndBegin(const AiConfig& cfg, const std::string& why, const std::string& focus, bool command,
+                           const CancellationToken* cancel, std::string& error);
+
     // Tool-result payloads longer than this many characters are replaced by a
     // short placeholder when building the /compact summarization input (see
     // buildTrimmedHistoryForSummary). Short outputs (status lines, small reads)
